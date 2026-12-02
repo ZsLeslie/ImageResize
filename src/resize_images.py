@@ -18,6 +18,10 @@ IMAGE_FORMATS = {
     ".bmp": "BMP",
     ".webp": "WEBP",
 }
+RESAMPLING_FILTERS = {
+    "bilinear": Image.Resampling.BILINEAR,
+    "lanczos": Image.Resampling.LANCZOS,
+}
 MILLIMETRES_PER_EXIF_UNIT = {2: 25.4, 3: 10.0}
 WGS84_SEMI_MAJOR_AXIS_M = 6378137.0
 WGS84_FLATTENING = 1 / 298.257223563
@@ -259,7 +263,14 @@ def pose_metadata(image: Image.Image, exif: Image.Exif) -> Optional[dict]:
     }
 
 
-def resize_image(source: Path, destination: Path, size: tuple[int, int]) -> bool:
+def resize_image(
+    source: Path,
+    destination: Path,
+    size: tuple[int, int],
+    *,
+    resample: Image.Resampling = Image.Resampling.LANCZOS,
+    json_output_dir: Optional[Path] = None,
+) -> bool:
     image_format = IMAGE_FORMATS[source.suffix.lower()]
     with Image.open(source, formats=[image_format]) as original:
         # DJI MPO files open at the primary JPEG, with the preview on a later frame.
@@ -277,13 +288,13 @@ def resize_image(source: Path, destination: Path, size: tuple[int, int]) -> bool
             image = image.convert("RGB")
         elif image.mode == "1":
             image = image.convert("L")
-        resized = image.resize(size, resample=Image.Resampling.LANCZOS)
+        resized = image.resize(size, resample=resample)
 
         options = {"quality": 95} if image_format == "JPEG" else {}
         if icc_profile := image.info.get("icc_profile"):
             options["icc_profile"] = icc_profile
 
-        json_path = destination.with_name(f"{destination.name}.json")
+        json_path = (json_output_dir or destination.parent) / f"{destination.stem}.json"
         with ExitStack() as rollback:
             with destination.open("xb") as output:
                 rollback.callback(destination.unlink, missing_ok=True)
@@ -300,13 +311,20 @@ def resize_image(source: Path, destination: Path, size: tuple[int, int]) -> bool
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="缩放 JPEG、PNG、BMP 和 WebP 图片，并将相机内参和 WGS84 位姿保存到 JSON 文件。",
-        epilog="输出图片保留原始文件名（含扩展名），JSON 文件在图片文件名后追加 .json。",
+        epilog="输出图片保留原始文件名（含扩展名），对应的 JSON 文件使用图片主文件名加 .json。",
     )
     parser.add_argument("input", type=Path, help="图片文件或目录（只扫描当前层）")
     parser.add_argument("width", type=positive_int, help="目标宽度（像素）")
     parser.add_argument("height", type=positive_int, help="目标高度（像素）")
     parser.add_argument(
-        "-o", "--output-dir", type=Path, help="输出目录（默认为图片所在目录下的 output 子目录）"
+        "-o", "--output-dir", type=Path, help="图片输出目录（默认为图片所在目录下的 output 子目录）"
+    )
+    parser.add_argument(
+        "--resample", type=str.lower, choices=RESAMPLING_FILTERS, default="lanczos",
+        help="缩放算法（默认：%(default)s）",
+    )
+    parser.add_argument(
+        "--json-output-dir", type=Path, help="JSON 输出目录（默认为图片输出目录）"
     )
     args = parser.parse_args()
 
@@ -328,16 +346,21 @@ def main() -> int:
             parser.error(f"找不到输入文件或目录：{args.input}")
 
         output_dir = args.output_dir or input_dir / "output"
+        json_output_dir = args.json_output_dir or output_dir
         output_dir.mkdir(parents=True, exist_ok=True)
+        json_output_dir.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         parser.exit(1, f"无法访问输入或输出目录：{error}\n")
 
     size = (args.width, args.height)
+    resample = RESAMPLING_FILTERS[args.resample]
     failed = False
     for source in sources:
         destination = output_dir / source.name
         try:
-            has_intrinsics = resize_image(source, destination, size)
+            has_intrinsics = resize_image(
+                source, destination, size, resample=resample, json_output_dir=json_output_dir
+            )
         except FileExistsError as error:
             print(f"输出文件已存在（{error.filename}）", file=sys.stderr)
             failed = True
