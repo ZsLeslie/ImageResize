@@ -1,3 +1,4 @@
+import argparse
 import json
 import math
 import subprocess
@@ -15,6 +16,7 @@ CALIBRATION_TAGS = (
     ("XMP-drone-dji:DewarpDataK6", 12),
     ("XMP-drone-dji:DewarpData", 9),
 )
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
 def read_dji_xmp(exiftool, image_paths):
@@ -75,57 +77,32 @@ def undistort_maps(image_size, calibration):
     return cv2.initUndistortRectifyMap(K, D, None, new_K, image_size, cv2.CV_16SC2)
 
 
-# ============================================================
-# 输入/输出目录
-# ============================================================
-
-input_dir = Path("images")
-output_dir = Path("images_undistorted")
-
-exiftool = which("exiftool")
-if exiftool is None:
-    raise SystemExit("ExifTool was not found. Add exiftool to PATH and try again.")
-
-output_dir.mkdir(parents=True, exist_ok=True)
-
-
-# ============================================================
-# 批量处理
-# ============================================================
-
-image_extensions = {
-    ".jpg", ".jpeg", ".png",
-    ".JPG", ".JPEG", ".PNG"
-}
-
-image_paths = sorted([
-    p for p in input_dir.iterdir()
-    if p.is_file() and p.suffix in image_extensions
-])
-
-print(f"\nFound {len(image_paths)} images")
-xmp_by_image = read_dji_xmp(exiftool, image_paths) if image_paths else {}
-
-
-for index, image_path in enumerate(image_paths, start=1):
-    metadata = xmp_by_image.get(image_path.name, {})
+def undistort_image(exiftool, image_path, metadata, output_path):
     if metadata.get(DEWARP_FLAG_TAG) in (1, "1"):
         print(f"[WARNING] Skip {image_path.name} (DJI XMP indicates the image is already dewarped)")
-        continue
+        return False
     calibration = read_calibration(metadata)
     if calibration is None:
         reason = metadata.get("ExifTool:Error") or "missing or invalid DJI XMP calibration"
         print(f"[WARNING] Skip {image_path.name} ({reason})")
-        continue
+        return False
 
     # 按相机标定使用的像素方向处理，显示方向由输出 EXIF 保留。
-    image = cv2.imread(
-        str(image_path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
-    )
+    # 通过 Path 读写文件，使 OpenCV 能处理 Windows 下的中文路径。
+    try:
+        image_bytes = image_path.read_bytes()
+    except OSError:
+        image_bytes = b""
+    image = None
+    if image_bytes:
+        image = cv2.imdecode(
+            np.frombuffer(image_bytes, dtype=np.uint8),
+            cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION,
+        )
 
     if image is None:
         print(f"[WARNING] Failed to read: {image_path}")
-        continue
+        return False
 
     h, w = image.shape[:2]
     map1, map2 = undistort_maps((w, h), calibration)
@@ -137,17 +114,18 @@ for index, image_path in enumerate(image_paths, start=1):
         borderMode=cv2.BORDER_CONSTANT
     )
 
-    output_path = output_dir / image_path.name
     extension = image_path.suffix.lower()
     write_params = []
     if extension in {".jpg", ".jpeg"}:
         write_params = [cv2.IMWRITE_JPEG_QUALITY, 98]
 
     # 先保存到临时文件，写入元数据成功后再替换正式输出。
-    with TemporaryDirectory(dir=output_dir) as temp_dir:
-        temp_path = output_dir / Path(temp_dir).name / f"image{extension}"
-        if not cv2.imwrite(str(temp_path), undistorted, write_params):
+    with TemporaryDirectory(dir=output_path.parent) as temp_dir:
+        temp_path = Path(temp_dir) / f"image{extension}"
+        success, encoded = cv2.imencode(extension, undistorted, write_params)
+        if not success:
             raise OSError(f"Failed to write image: {output_path}")
+        temp_path.write_bytes(encoded.tobytes())
 
         # 按块复制 EXIF 和 XMP，保留 DJI 自定义字段。标定标签记录原始拍摄参数。
         exif_args = (
@@ -166,12 +144,58 @@ for index, image_path in enumerate(image_paths, start=1):
             check=True,
         )
         temp_path.replace(output_path)
+    return True
 
-    print(
-        f"[{index:4d}/{len(image_paths):4d}] "
-        f"{image_path.name} -> {output_path}"
+
+def main():
+    parser = argparse.ArgumentParser(description="根据 DJI XMP 标定参数对图像去畸变。")
+    parser.add_argument(
+        "-i", "--input", type=Path, default=Path("images"),
+        help="原始图像文件或目录（目录只扫描当前层，默认 %(default)s）",
     )
+    parser.add_argument(
+        "-o", "--output-dir", type=Path, default=Path("images_undistorted"),
+        help="去畸变图像的输出目录（默认 %(default)s）",
+    )
+    args = parser.parse_args()
+
+    input_path = args.input.absolute()
+    output_dir = args.output_dir.resolve()
+    if input_path.is_file():
+        if input_path.suffix.lower() not in IMAGE_EXTENSIONS:
+            parser.error("仅支持 JPEG 和 PNG 图像")
+        input_dir = input_path.parent
+        image_paths = [input_path]
+    elif input_path.is_dir():
+        input_dir = input_path
+        image_paths = sorted(
+            path for path in input_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+        )
+    else:
+        parser.error(f"找不到原始图像文件或目录：{input_path}")
+
+    output_paths = [output_dir / path.name for path in image_paths]
+    if output_dir == input_dir.resolve() or not set(output_paths).isdisjoint(
+        path.resolve() for path in image_paths
+    ):
+        parser.error("输出目录必须与原始图像所在目录不同，以免覆盖原图")
+
+    exiftool = which("exiftool")
+    if exiftool is None:
+        raise SystemExit("ExifTool was not found. Add exiftool to PATH and try again.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\nFound {len(image_paths)} images")
+    xmp_by_image = read_dji_xmp(exiftool, image_paths) if image_paths else {}
+    for index, (image_path, output_path) in enumerate(zip(image_paths, output_paths), start=1):
+        metadata = xmp_by_image.get(image_path.name, {})
+        if undistort_image(exiftool, image_path, metadata, output_path):
+            print(f"[{index:4d}/{len(image_paths):4d}] {image_path.name} -> {output_path}")
+
+    print("\nFinished.")
+    print(f"Output directory: {output_dir}")
 
 
-print("\nFinished.")
-print(f"Output directory: {output_dir.resolve()}")
+if __name__ == "__main__":
+    main()
