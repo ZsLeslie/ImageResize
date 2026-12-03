@@ -100,7 +100,7 @@ runs/
 checkpoints/
 results/
 experiments/
-images*/
+image*/
 
 # ==============================
 # 模型权重文件（按项目需要调整）

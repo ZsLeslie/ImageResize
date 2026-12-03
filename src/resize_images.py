@@ -28,6 +28,7 @@ WGS84_FLATTENING = 1 / 298.257223563
 DJI_XMP_NAMESPACE = "{http://www.dji.com/drone-dji/1.0/}"
 JPEG_XMP_PREFIX = b"http://ns.adobe.com/xap/1.0/\x00"
 EXIF_CAMERA_ROTATION_DEG = {3: 180, 4: 180, 5: -90, 6: -90, 7: 90, 8: 90}
+PinholeCalibration = tuple[int, int, float, float, float, float]
 
 
 def positive_int(value: str) -> int:
@@ -84,20 +85,71 @@ def pixel_focal_lengths(
     return None
 
 
+def dji_pinhole_calibration(
+    dji: dict, oriented_size: tuple[int, int], orientation: int
+) -> Optional[PinholeCalibration]:
+    for tag, field_count in (("dewarpdatak6", 12), ("dewarpdata", 9)):
+        raw_data = dji.get(tag)
+        if not raw_data:
+            continue
+        try:
+            values = tuple(float(value) for value in raw_data.rpartition(";")[2].split(","))
+        except ValueError:
+            continue
+        if len(values) == field_count and min(values[:2]) > 0 and all(map(math.isfinite, values)):
+            break
+    else:
+        return None
+
+    fx, fy, cx_offset, cy_offset = values[:4]
+    swap_axes = orientation in (5, 6, 7, 8)
+    width, height = oriented_size[::-1] if swap_axes else oriented_size
+    # The dewarping script uses OpenCV pixel centers. Export COLMAP corner coordinates.
+    cx, cy = width / 2.0 + cx_offset + 0.5, height / 2.0 + cy_offset + 0.5
+    if orientation in (2, 3, 7, 8):
+        cx = width - cx
+    if orientation in (3, 4, 6, 7):
+        cy = height - cy
+    if swap_axes:
+        fx, fy, cx, cy = fy, fx, cy, cx
+    return (*oriented_size, fx, fy, cx, cy)
+
+
 def intrinsics_metadata(
-    exif: Image.Exif, oriented_size: tuple[int, int], output_size: tuple[int, int]
+    exif: Image.Exif,
+    oriented_size: tuple[int, int],
+    output_size: tuple[int, int],
+    calibrated_intrinsics: Optional[PinholeCalibration] = None,
+    *,
+    dji: Optional[dict] = None,
 ) -> dict:
     source_width, source_height = oriented_size
     width, height = output_size
     scale_x = width / source_width
     scale_y = height / source_height
-    intrinsics = None
+    calibration_source = "user_calibration"
+    if calibrated_intrinsics is None and dji:
+        orientation = exif.get(ExifTags.Base.Orientation, 1)
+        calibrated_intrinsics = dji_pinhole_calibration(dji, oriented_size, orientation)
+        calibration_source = "dji_xmp_dewarp_data"
 
-    if focal_lengths := pixel_focal_lengths(exif, oriented_size):
+    if calibrated_intrinsics is not None:
+        ref_width, ref_height, ref_fx, ref_fy, ref_cx, ref_cy = calibrated_intrinsics
+        ref_scale_x, ref_scale_y = width / ref_width, height / ref_height
+        values = (ref_fx * ref_scale_x, ref_fy * ref_scale_y,
+                  ref_cx * ref_scale_x, ref_cy * ref_scale_y)
+        focal_length_source = principal_point_source = calibration_source
+    elif focal_lengths := pixel_focal_lengths(exif, oriented_size):
         source_fx, source_fy, focal_length_source = focal_lengths
-        fx, fy = source_fx * scale_x, source_fy * scale_y
         # The origin is the image corner, so the first pixel is centered at (0.5, 0.5).
-        cx, cy = width / 2.0, height / 2.0
+        values = (source_fx * scale_x, source_fy * scale_y, width / 2.0, height / 2.0)
+        principal_point_source = "image_center"
+    else:
+        values = None
+
+    intrinsics = None
+    if values is not None:
+        fx, fy, cx, cy = values
         intrinsics = {
             "fx": fx,
             "fy": fy,
@@ -105,7 +157,7 @@ def intrinsics_metadata(
             "cy": cy,
             "K": [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
             "focal_length_source": focal_length_source,
-            "principal_point_source": "image_center",
+            "principal_point_source": principal_point_source,
             "coordinate_origin": "top_left_image_corner",
         }
 
@@ -236,8 +288,9 @@ def camera_to_ecef(
     return transform
 
 
-def pose_metadata(image: Image.Image, exif: Image.Exif) -> Optional[dict]:
-    dji = read_dji_xmp(image)
+def pose_metadata(image: Image.Image, exif: Image.Exif, *, dji: Optional[dict] = None) -> Optional[dict]:
+    if dji is None:
+        dji = read_dji_xmp(image)
     yaw = finite_number(dji.get("gimbalyawdegree"))
     pitch = finite_number(dji.get("gimbalpitchdegree"))
     roll = finite_number(dji.get("gimbalrolldegree"))
@@ -270,6 +323,7 @@ def resize_image(
     *,
     resample: Image.Resampling = Image.Resampling.LANCZOS,
     json_output_dir: Optional[Path] = None,
+    calibrated_intrinsics: Optional[PinholeCalibration] = None,
 ) -> bool:
     image_format = IMAGE_FORMATS[source.suffix.lower()]
     with Image.open(source, formats=[image_format]) as original:
@@ -279,9 +333,10 @@ def resize_image(
 
         image = ImageOps.exif_transpose(original)
         exif = original.getexif()
-        metadata = intrinsics_metadata(exif, image.size, size)
+        dji = read_dji_xmp(original)
+        metadata = intrinsics_metadata(exif, image.size, size, calibrated_intrinsics, dji=dji)
         metadata["image"] = destination.name
-        metadata["pose"] = pose_metadata(original, exif)
+        metadata["pose"] = pose_metadata(original, exif, dji=dji)
         if "transparency" in image.info:
             image = image.convert("RGBA")
         elif image.mode == "P":
@@ -326,7 +381,23 @@ def main() -> int:
     parser.add_argument(
         "--json-output-dir", type=Path, help="JSON 输出目录（默认为图片输出目录）"
     )
+    parser.add_argument(
+        "--calibrated-intrinsics", nargs=6, type=float,
+        metavar=("REF_WIDTH", "REF_HEIGHT", "FX", "FY", "CX", "CY"),
+        help="已有 PINHOLE 内参的参考尺寸和参数（COLMAP 像素坐标），用于与标定几何一致的图像",
+    )
     args = parser.parse_args()
+
+    calibrated_intrinsics = None
+    if args.calibrated_intrinsics is not None:
+        ref_width, ref_height, fx, fy, cx, cy = args.calibrated_intrinsics
+        if not (
+            all(map(math.isfinite, args.calibrated_intrinsics))
+            and ref_width.is_integer() and ref_height.is_integer()
+            and min(ref_width, ref_height, fx, fy) > 0
+        ):
+            parser.error("--calibrated-intrinsics 要求参考尺寸为正整数，焦距为有限正数，主点为有限数值")
+        calibrated_intrinsics = (int(ref_width), int(ref_height), fx, fy, cx, cy)
 
     try:
         if args.input.is_file():
@@ -359,7 +430,8 @@ def main() -> int:
         destination = output_dir / source.name
         try:
             has_intrinsics = resize_image(
-                source, destination, size, resample=resample, json_output_dir=json_output_dir
+                source, destination, size, resample=resample, json_output_dir=json_output_dir,
+                calibrated_intrinsics=calibrated_intrinsics,
             )
         except FileExistsError as error:
             print(f"输出文件已存在（{error.filename}）", file=sys.stderr)
@@ -370,7 +442,7 @@ def main() -> int:
         else:
             print(f"{source} -> {destination} ({args.width} × {args.height})")
             if not has_intrinsics:
-                print(f"{source} 的 EXIF 缺少可用焦距数据，JSON 内参已标记为空。", file=sys.stderr)
+                print(f"{source} 缺少可用的 DJI 标定和 EXIF 焦距数据，JSON 内参已标记为空。", file=sys.stderr)
 
     return int(failed)
 
